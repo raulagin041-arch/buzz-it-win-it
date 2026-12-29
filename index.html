@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>مين ضغط أولاً؟</title>
+<link href="https://fonts.googleapis.com/css2?family=Lalezar&family=Tajawal:wght@400;700&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.js"></script>
+<style>
+ body{font-family:Tajawal,sans-serif;background:#1d1240;color:#fff;min-height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+ h1,h2,.num{font-family:Lalezar,Tajawal,sans-serif}
+ .card{background:#2b1c5c;border-radius:1.25rem;padding:1rem}
+ .btn{border-radius:.9rem;padding:.8rem 1rem;font-weight:700;background:#ffd23f;color:#1d1240}
+ .field{width:100%;border-radius:.9rem;padding:.8rem;color:#1d1240;text-align:center;font-size:1.1rem}
+ #buzz{width:min(72vw,18rem);aspect-ratio:1;border-radius:50%;font:2rem Lalezar,sans-serif;border:.7rem solid #fff3;box-shadow:0 14px 0 #0006;touch-action:manipulation;user-select:none;-webkit-tap-highlight-color:transparent}
+ #buzz:active{transform:translateY(10px);box-shadow:0 4px 0 #0006}
+ .ready{background:#18b85a}.locked{background:#e23b4e}.win{background:#ffd23f;color:#1d1240}.off{background:#666}
+</style>
+</head>
+<body>
+<main class="max-w-md mx-auto p-4 space-y-4">
+ <p id="msg" role="status" class="text-center text-yellow-300 empty:hidden"></p>
+
+ <section id="home" class="space-y-4">
+  <h1 class="text-5xl text-center py-4">مين ضغط أولاً؟</h1>
+  <button id="create" class="btn w-full text-xl">إنشاء غرفة جديدة</button>
+  <div class="card space-y-3">
+   <h2 class="text-2xl">انضمام لغرفة</h2>
+   <input id="name" class="field" maxlength="18" placeholder="اسمك">
+   <input id="code" class="field" inputmode="numeric" maxlength="4" placeholder="كود الغرفة (4 أرقام)">
+   <button id="join" class="btn w-full">انضمام</button>
+  </div>
+ </section>
+
+ <section id="host" class="hidden space-y-4">
+  <div class="card text-center">
+   <div>كود الغرفة</div>
+   <div id="hcode" class="num text-6xl tracking-widest" dir="ltr"></div>
+   <button id="copy" class="btn">نسخ رابط الدعوة</button>
+  </div>
+  <button id="reset" class="btn w-full text-2xl !py-6">تصفير الجرس / جولة جديدة</button>
+  <div class="card"><h2 class="text-2xl mb-2">ترتيب الضغط</h2><ol id="hrank" class="space-y-2"></ol></div>
+  <div class="card"><h2 class="text-2xl mb-2">اللاعبون</h2><ul id="players" class="space-y-2"></ul></div>
+ </section>
+
+ <section id="player" class="hidden space-y-4 text-center">
+  <div class="card flex justify-around">
+   <div>نقاطك<div id="score" class="num text-4xl">0</div></div>
+   <div>ترتيبك<div id="place" class="num text-4xl">-</div></div>
+   <div>الغرفة<div id="pcode" class="num text-4xl"></div></div>
+  </div>
+  <div id="winner" class="num text-2xl min-h-[2.5rem]"></div>
+  <div class="flex justify-center py-2"><button id="buzz" class="off">انتظر…</button></div>
+  <label class="block">صوت الجرس
+   <select id="sound" class="field mt-1">
+    <option value="bell">جرس كلاسيكي</option><option value="siren">سرينة</option><option value="horn">كلاكس</option>
+   </select>
+  </label>
+  <div class="card text-right"><ol id="prank" class="space-y-2"></ol></div>
+ </section>
+</main>
+
+<script>
+// ▼▼▼ ضع بيانات مشروعك هنا ▼▼▼
+const SUPABASE_URL = 'https://lzjtvujndtymifnenvqy.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_H4KLbv6Qt_NbA4-cAgT-bw_MagVyAjE';
+// ▲▲▲ لا تضع أبداً مفتاح secret أو service_role ▲▲▲
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const say = t => $('msg').textContent = t;
+const store = {
+  get(k){ try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
+  set(k,v){ try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+const myId = store.get('id') || Math.random().toString(36).slice(2,10);
+store.set('id', myId);
+
+let db, ch, role, room, myName, hostTimer, winTimer, connected = false;
+// الحالة الرسمية يملكها الهوست، واللاعبون يستقبلون نسخة منها
+let S = { round:1, buzzes:[], scores:{}, players:[], final:false, openedAt:Date.now() };
+let openAt = 0, seenRound = 0, pressed = 0;
+
+function show(id){ ['home','host','player'].forEach(s => $(s).classList.toggle('hidden', s!==id)); }
+const send = (event, payload={}) => ch.send({ type:'broadcast', event, payload });
+
+function connect(asRole, code, name){
+  if (SUPABASE_URL.includes('YOUR-') || SUPABASE_ANON_KEY.includes('YOUR-'))
+    return say('ضع SUPABASE_URL و SUPABASE_ANON_KEY داخل الملف أولاً');
+  db ||= supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  role = asRole; room = code; myName = name;
+  say('جارٍ الاتصال…');
+  const me = ch = db.channel('buzz-' + code, { config:{ broadcast:{ self:false }, presence:{ key:myId } } });
+  const joinedAt = Date.now();
+
+  me.on('presence', { event:'sync' }, () => {
+    const all = Object.values(me.presenceState()).map(a => a[a.length-1]);
+    const hostHere = all.some(p => p.role==='host');
+    if (role==='host') {
+      // تفادي تكرار كود مستخدم من هوست آخر
+      if (all.some(p => p.role==='host' && p.id!==myId && p.joinedAt<joinedAt) && !store.get('host-'+room)) {
+        db.removeChannel(me); return createRoom();
+      }
+      S.players = all.filter(p => p.role==='player').map(p => ({ id:p.id, name:p.name }));
+      publish();
+    } else if (hostHere) { clearTimeout(hostTimer); say(''); }
+    else if (connected) { say('المقدم غير متصل حالياً'); paintOff(); }
+  });
+
+  if (role==='host') {
+    me.on('broadcast', { event:'buzz' }, ({ payload }) => addBuzz(payload));
+    me.on('broadcast', { event:'hello' }, () => publish());
+  } else {
+    me.on('broadcast', { event:'state' }, ({ payload }) => receive(payload));
+  }
+
+  me.subscribe(async status => {
+    if (status==='SUBSCRIBED') {
+      connected = true;
+      await me.track({ id:myId, name, role, joinedAt });
+      if (ch !== me) return;
+      if (role==='player') {
+        send('hello');
+        hostTimer = setTimeout(() => say('لا يوجد مقدم في هذه الغرفة، تأكد من الكود'), 5000);
+      } else say('');
+      show(role);
+    } else if (status==='CHANNEL_ERROR' || status==='TIMED_OUT') {
+      say('تعذر الاتصال، تحقق من المفاتيح وإعدادات Realtime'); paintOff();
+    }
+  });
+}
+
+/* ---------- الهوست ---------- */
+function createRoom(){
+  const code = String(1000 + Math.floor(Math.random()*9000));
+  S = { round:1, buzzes:[], scores:{}, players:[], final:false, openedAt:Date.now() };
+  openHost(code);
+}
+function openHost(code){
+  $('hcode').textContent = code;
+  history.replaceState(null, '', '?host=' + code);
+  connect('host', code, 'المقدم');
+}
+function publish(){
+  store.set('host-'+room, S);
+  send('state', { ...S, age: Date.now() - S.openedAt });
+  renderHost();
+}
+function addBuzz({ id, name, t, round }){
+  if (round!==S.round || S.buzzes.some(b => b.id===id) || !(t>=0)) return;
+  if (S.buzzes.length && Date.now()-S.firstAt > 3000) return;
+  if (!S.buzzes.length) {
+    S.firstAt = Date.now();
+    // مهلة قصيرة لتعويض تأخر الشبكة قبل إعلان الفائز
+    winTimer = setTimeout(() => { S.final = true; publish(); }, 400);
+  }
+  if (S.final) t = Math.max(t, S.buzzes[0].t);
+  S.buzzes.push({ id, name:String(name).slice(0,18), t });
+  S.buzzes.sort((a,b) => a.t-b.t);
+  publish();
+}
+function renderHost(){
+  $('hrank').innerHTML = rankHTML();
+  $('players').innerHTML = S.players.map(p => `
+    <li class="flex items-center gap-2">
+      <span class="flex-1 truncate">${esc(p.name)}</span>
+      <b class="num text-2xl">${S.scores[p.id]||0}</b>
+      <button class="btn" data-id="${esc(p.id)}" data-d="1" aria-label="زيادة نقطة">+1</button>
+      <button class="btn" data-id="${esc(p.id)}" data-d="-1" aria-label="إنقاص نقطة" dir="ltr">-1</button>
+    </li>`).join('') || '<li>بانتظار اللاعبين، أرسل لهم رابط الدعوة</li>';
+}
+function rankHTML(){
+  if (!S.buzzes.length) return '<li>لم يضغط أحد بعد</li>';
+  if (!S.final) return '<li>جارٍ تحديد الأسرع…</li>';
+  return S.buzzes.map((b,i) => `<li class="flex justify-between gap-2">
+    <span class="truncate">${i+1}. ${esc(b.name)}</span>
+    <span dir="ltr">${i ? '+'+Math.round(b.t-S.buzzes[0].t)+' ms' : '🥇'}</span></li>`).join('');
+}
+
+/* ---------- اللاعب ---------- */
+function receive(state){
+  S = state;
+  if (S.round!==seenRound) {          // جولة جديدة: ابدأ العدّ من هذه اللحظة
+    seenRound = S.round; pressed = 0;
+    openAt = performance.now() - (S.buzzes.length ? S.age : Math.min(S.age, 0));
+  }
+  clearTimeout(hostTimer); say('');
+  const score = S.scores[myId]||0;
+  $('score').textContent = score;
+  $('place').textContent = 1 + S.players.filter(p => (S.scores[p.id]||0) > score).length;
+  $('pcode').textContent = room;
+  $('prank').innerHTML = rankHTML();
+  paint();
+}
+function paint(){
+  const first = S.final && S.buzzes[0], b = $('buzz');
+  const mine = S.buzzes.some(x => x.id===myId);
+  $('winner').textContent = first ? 'الأسرع: ' + first.name : '';
+  if (first && first.id===myId) { b.className='win'; b.textContent='أنت الأسرع!'; }
+  else if (S.buzzes.length) { b.className='locked'; b.textContent = mine||pressed===S.round ? 'تم تسجيلك' : 'مغلق'; }
+  else if (pressed===S.round) { b.className='locked'; b.textContent='تم الضغط'; }
+  else { b.className='ready'; b.textContent='اضغط!'; }
+}
+function paintOff(){ if (role==='player') { $('buzz').className='off'; $('buzz').textContent='انتظر…'; } }
+function buzz(){
+  if (role!=='player' || pressed===S.round || $('buzz').classList.contains('off')) return;
+  const t = performance.now() - openAt;
+  pressed = S.round;               // يُسمح بضغطة واحدة؛ المتأخر يُسجَّل لحساب الفرق
+  playSound($('sound').value);
+  navigator.vibrate?.(80);
+  send('buzz', { id:myId, name:myName, t, round:S.round });
+  paint();
+}
+
+/* ---------- الصوت (Web Audio) ---------- */
+let audio;
+function unlock(){ audio ||= new (window.AudioContext||window.webkitAudioContext)(); audio.resume(); }
+function tone(type, freqs, dur, vol){
+  unlock();
+  const now = audio.currentTime, g = audio.createGain();
+  g.gain.setValueAtTime(vol, now);
+  g.gain.exponentialRampToValueAtTime(.001, now+dur);
+  g.connect(audio.destination);
+  freqs.forEach(points => {
+    const o = audio.createOscillator(); o.type = type;
+    points.forEach((f,i) => o.frequency[i?'linearRampToValueAtTime':'setValueAtTime'](f, now + dur*i/Math.max(points.length-1,1)));
+    o.connect(g); o.start(now); o.stop(now+dur);
+  });
+}
+function playSound(k){
+  if (k==='bell') tone('sine', [[880],[1320],[1760]], 1, .2);
+  if (k==='siren') tone('sawtooth', [[500,1100,500,1100,500]], 1.2, .15);
+  if (k==='horn') tone('square', [[311],[392]], .5, .15);
+}
+
+/* ---------- الأحداث ---------- */
+$('create').onclick = createRoom;
+$('join').onclick = () => {
+  const name = $('name').value.trim(), code = $('code').value.trim();
+  if (!name || !/^\d{4}$/.test(code)) return say('اكتب اسمك وكوداً من 4 أرقام');
+  unlock(); store.set('name', name);
+  history.replaceState(null, '', '?room=' + code);
+  connect('player', code, name);
+};
+$('copy').onclick = async () => {
+  const link = location.origin + location.pathname + '?room=' + room;
+  try { await navigator.clipboard.writeText(link); say('تم نسخ الرابط'); } catch { say(link); }
+};
+$('reset').onclick = () => {
+  clearTimeout(winTimer);
+  Object.assign(S, { round:S.round+1, buzzes:[], final:false, openedAt:Date.now() });
+  publish();
+};
+$('players').onclick = e => {
+  const { id, d } = e.target.dataset;
+  if (id) { S.scores[id] = (S.scores[id]||0) + Number(d); publish(); }
+};
+$('buzz').onpointerdown = buzz;
+$('buzz').onclick = e => { if (e.detail===0) buzz(); };   // لوحة المفاتيح
+$('sound').onchange = e => playSound(e.target.value);
+
+// فتح رابط دعوة، أو استعادة غرفة الهوست بعد تحديث الصفحة
+const q = new URLSearchParams(location.search);
+$('code').value = q.get('room') || '';
+$('name').value = store.get('name') || '';
+const saved = q.get('host') && store.get('host-' + q.get('host'));
+if (saved) {
+  S = saved;
+  if (S.buzzes.length) S.final = true;
+  openHost(q.get('host'));
+}
+</script>
+</body>
+</html>
